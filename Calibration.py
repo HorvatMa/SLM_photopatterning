@@ -25,8 +25,9 @@ from tqdm import tqdm
 from RectangleFinder_v2 import ImageSelectorApp
 import tkinter as tk
 from skimage.filters import gaussian
+import matplotlib
+matplotlib.use('QtAgg')
 
-            
             
 
 class SLMcalibration:

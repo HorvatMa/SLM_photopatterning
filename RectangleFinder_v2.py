@@ -8,6 +8,7 @@ Created on Wed Dec  6 15:01:01 2023
 import tkinter as tk
 from PIL import Image, ImageTk
 from tkinter import colorchooser
+from tkinter import simpledialog
 from itertools import cycle
 import numpy as np
 import io
@@ -171,7 +172,9 @@ class ImageSelectorApp:
     def save_image(self):
         
         # Save the current state of the canvas, including the image and rectangle coordinates
-        save_name = tk.simpledialog.askstring("Input", "Enter the name of the save file full path (example: C:/Anej/LC.png)")
+        #save_name = tk.simpledialog.askstring("Input", "Enter the name of the save file full path (example: C:/Anej/LC.png)")
+        
+        save_name = simpledialog.askstring("Input", "Enter the name of the save file full path (example: C:/Anej/LC.png)")
         
         if save_name:
             # Save the canvas content as an image
@@ -346,7 +349,8 @@ class ImageSelectorApp:
             rectangle_coords =  self.scale_coord_to_og((self.start_x, self.start_y, self.end_x, self.end_y))
             
             #What's the name of rectangle
-            rectangle_name = tk.simpledialog.askstring("Input", "Enter the name for the rectangle (without spaces):")
+            #rectangle_name = tk.simpledialog.askstring("Input", "Enter the name for the rectangle (without spaces):")
+            rectangle_name = simpledialog.askstring("Input", "Enter the name for the rectangle (without spaces):")
             
 
         

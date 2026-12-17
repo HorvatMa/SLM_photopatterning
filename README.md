@@ -27,12 +27,12 @@ Everything runs from one GUI: **`GUI_SLM_v2.py`**.
 | Device | Used for | Talks to the PC via | Code |
 |---|---|---|---|
 | SLM, 1920 × 1200, connected as a **second monitor** | displays the pattern; the 10-bit value of every pixel is encoded in the RGB color | `slmpy` (wxPython fullscreen window) | `Calibration.SLMcalibration.init_SLM`, `convert_to_RGB` |
-| FLIR polarization camera (Sony IMX250MZR sensor, 2448 × 2048) | measuring the SLM response for the calibration | PySpin (Spinnaker SDK) | `Calibration.SLMcalibration.init_camera` / `get_image` |
+| FLIR polarization camera (Sony IMX250MZR sensor, 2448 × 2048), looking at the sample plane | measuring the SLM response for the calibration, and the live correction | PySpin (Spinnaker SDK) | `Calibration.SLMcalibration.init_camera` / `get_image` |
 | Thorlabs ITC4020 LED/laser diode controller | illumination current, on/off | PyVISA (USB, serial `M00248415`) | `VISA_connection.LaserController` |
 | Thorlabs ELL6B Elliptec 2-position filter mount | timed exposure (pos. 1 = home, ND filter; pos. 2 = open) | `thorlabs_elliptec` (serial COM port) | `filtermount.ELL6Bmanager` |
 | NVIDIA GPU (optional) | fast minimization with cupy | CUDA 12 | `minimize_cuda.py` |
 
-The camera is only needed for the calibration scan; the GUI itself does not use it.
+The camera is needed for the calibration scan and for the live correction in the GUI (it connects only when you press **Connect camera**).
 
 ---
 
@@ -109,6 +109,8 @@ python calibration_run.py      :: calibration scan (interactive, in a terminal)
 python create_vzorec_360.py    :: generate a wanted pattern (edit the bottom of the file first)
 python see_scan_file.py        :: inspect a calibration scan (set the file name at the top)
 python test_slm_display.py     :: check that the SLM image is displayed right (new PC)
+python live_correction.py register / correct <pattern.npz>   :: live correction without the GUI
+python fringing_test.py        :: do large bit jumps between neighbouring pixels spoil the polarization?
 ```
 
 At startup the GUI opens the SLM window on the second screen and connects to the ITC4020; both must
@@ -145,8 +147,9 @@ The SLM works with any graphics card (Intel/AMD/NVIDIA); NVIDIA is only needed f
    in **degrees, 0–360**, saved as `.npy` into `SLM_patterns/`. The file has helper functions for lines, splay/bend
    defects, text, sinusoidal patterns, etc.
 2. **Calibrate** (`calibration_run.py`). Do this once per setup or wavelength, or when the optics change:
-   - the SLM shows a uniform image, the camera takes a frame and you **select the SLM area (ROI)** with the mouse
-     in a Tk window (`RectangleFinder_v2.py`)
+   - the SLM shows a uniform image and you **select the SLM area (ROI)** with the mouse in a Tk window
+     (`RectangleFinder_v2.py`). The camera image there is **live**; the rectangle stays in place while the image updates,
+     and **Freeze** stops the updates
    - the program sets every bit (default `0..1022` in steps of 2) on the whole SLM, waits 1.1 s for the SLM to respond,
      averages `n_average` frames, optionally Gaussian-smooths them, and stores the normalized Stokes parameters for every ROI pixel
    - output: `<name>.dat` (big array) + `<name>_info.npz` (metadata) in `SLM_scan_files/`
@@ -155,7 +158,26 @@ The SLM works with any graphics card (Intel/AMD/NVIDIA); NVIDIA is only needed f
    measured (S1, S2) is closest to the wanted `(cos 2ψ, sin 2ψ)`, with a smoothness term weighted by λ.
    The result is saved as `<name>.npz` in `SLM_optimized_structures/` and plotted.
 4. **Show** (GUI, *SLM pattern file* section): the new file is already selected in the list; **Show** sends it to the SLM.
-5. **Expose** (GUI): set the LED current and turn the diode **ON**, connect the Elliptec, then **SET TIMED** moves the filter mount to
+5. **Live correction** (GUI, *Camera & correction* tab, optional but recommended; the tab also has a **Live view** of the
+   AoLP next to the wanted pattern). The minimizer only uses the
+   calibration, so drift, pixel crosstalk and non-uniformity are not corrected. The camera looks at the sample plane, so it can
+   measure the real result and correct it:
+   - LED on with the **ND filter in**, then **Connect camera** (exposure 500 ms; the "camera level" in the log should be about 0.3–0.9).
+   - **Register SLM → camera** (~20 s, once per session or after touching the optics): shows test patterns (halves, a corner,
+     a 5 × 7 grid of squares) and fits the affine map SLM pixel → camera superpixel. Measured on 17.12.2026: not mirrored,
+     rotated 1.3°, 0.558 superpixels per SLM pixel. Saved in `live_correction/registration_latest.npz`.
+   - Select the pattern in the *SLM pattern* list and press **Correct selected pattern**. Each iteration shows the bits, measures
+     ψ, and changes every pixel by `−gain · error / slope` (slope ≈ −0.5°/bit from the selected calibration file). It stops when the
+     RMS error stops improving. The best pattern stays on the SLM and is saved as `<name>_corrected.npz` (same format, so **Show**
+     works), with an image of every iteration in `live_correction/<name>_<time>/`.
+   - Typical result: uniform 90° from 1.8° to 0.6° RMS, a +1 defect from 2.0° to 0.6° RMS, in 4–6 iterations (~3 s each).
+   - Then **cover the camera** and expose. Settings: *gain* (0.6), *smoothing σ* in camera superpixels (1), *edge limit*: where the wanted
+     angle changes faster than this (deg per superpixel) the measured error is mostly optical blur, so it is not used there (0 = off).
+   - The correction works at camera resolution (1 superpixel ≈ 1.8 SLM pixels, plus the optical blur), not on single SLM pixels.
+   - Without the GUI: `python live_correction.py register`, `python live_correction.py correct uniform_90.npz`
+     (`--simulate` runs it on a simulated camera).
+   - Full description, results and the fringing (elliptical polarization) investigation: **[docs/LIVE_CORRECTION.md](docs/LIVE_CORRECTION.md)**.
+6. **Expose** (GUI): set the LED current and turn the diode **ON**, connect the Elliptec, then **SET TIMED** moves the filter mount to
    position 2 for the set time and back to position 1 afterwards. **Abort** returns it at once.
 
 ---
@@ -168,7 +190,8 @@ The SLM works with any graphics card (Intel/AMD/NVIDIA); NVIDIA is only needed f
 |---|---|
 | `SLM_scan_files/` | calibration scans |
 | `SLM_patterns/` | wanted patterns (`.npy`) |
-| `SLM_optimized_structures/` | minimized SLM bit maps (`.npz`) shown by the GUI |
+| `SLM_optimized_structures/` | minimized SLM bit maps (`.npz`) shown by the GUI, also the `_corrected` ones |
+| `live_correction/` | SLM → camera registrations and the images of every correction run |
 
 Data files are **not** in the repo (`.gitignore`).
 
@@ -193,6 +216,8 @@ Data files are **not** in the repo (`.gitignore`).
 GUI_SLM_v2.py         main PyQt5 GUI: minimizer + SLM pattern display + LED diode + Elliptec
 Calibration.py        SLMcalibration: SLM (slmpy) and camera (PySpin) wrapper + calibration scan (SLM_scan)
 calibration_run.py    script that runs a calibration scan
+live_correction.py    SLM -> camera registration + closed-loop correction of the SLM bits with the camera
+fringing_test.py      DoLP loss at large bit jumps between neighbouring SLM pixels (docs/LIVE_CORRECTION.md, section 5)
 polarimetry.py        polarization camera image -> 4 channels (polar_image) -> Stokes (stokes, psi, chi)
 minimize_cuda.py      get_best_psi on the GPU (cupy)
 minimize_pattern.py   get_best_psi on the CPU (numba), same interface without cuda_on

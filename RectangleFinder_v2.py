@@ -8,10 +8,13 @@ Created on Wed Dec  6 15:01:01 2023
 import tkinter as tk
 from PIL import Image, ImageTk
 from tkinter import colorchooser
+from tkinter import simpledialog
 from itertools import cycle
 import numpy as np
 import io
 import os
+import threading
+import queue
 import cv2 
 
 
@@ -29,21 +32,15 @@ class ImageSelectorApp:
                                         of deleting objects hand by hand)
         - In the left corner you can see the top left and bottom right coordinates of current selection.
         - If you get an error of not able to find the picture, try reseting the console..
+        - LIVE: if you pass frame_source (a function that returns a new uint8 image, e.g. from the camera),
+          the image is updated continuously. The rectangles stay where you drew them (they are stored in
+          image coordinates). "Freeze" stops the updates (and the camera), "Live" starts them again.
     '''
-    def __init__(self, root, image):
+    def __init__(self, root, image, frame_source=None):
         self.root = root
         self.root.title("Image Selector")
 
-        # Load the image
-        # Step 3: Apply a colormap using OpenCV (for example, COLORMAP_JET)
-        colored_img = cv2.applyColorMap(image, cv2.COLORMAP_VIRIDIS)
-        
-        # Step 4: Convert the colormapped image (BGR format) to RGB format
-        colored_img_rgb = cv2.cvtColor(colored_img, cv2.COLOR_BGR2RGB)
-        
-
-
-        self.original_image = Image.fromarray(colored_img_rgb )
+        self.original_image = self.to_pil(image)
 
         #Zato da imaš kopijo originala, ki ga lahko zoomaš
         self.image = self.original_image.copy()
@@ -154,6 +151,24 @@ class ImageSelectorApp:
         self.colors = cycle(["red", "blue", "green", "orange", "purple"])
         self.current_color = 'red'
         
+        # Live camera preview: frames are taken in a background thread (the camera is slow),
+        # and the Tk loop picks up the newest one every 100 ms.
+        self.frame_source = frame_source
+        self.frozen = frame_source is None
+        self.closing = False
+        self.frames = queue.Queue(maxsize=1)
+        self.frame_count = 0
+        self.grab_thread = None
+        if frame_source is not None:
+            self.freeze_button = tk.Button(self.button_frame, text="Freeze", bg='gray25', fg='white',
+                                           command=self.toggle_freeze, height=2, width=15)
+            self.freeze_button.grid(row=2, column=0, sticky=tk.NE, pady=(10, 0))
+            self.live_text = tk.StringVar(value="LIVE")
+            tk.Label(self.button_frame, textvariable=self.live_text, fg='red', font=('Arial', 11, 'bold')).grid(row=3, column=0)
+            self.grab_thread = threading.Thread(target=self.grab_loop, daemon=True)
+            self.grab_thread.start()
+            self.root.after(100, self.poll_frames)
+
         # Text box to display coordinates
         self.coordinates_text = tk.StringVar()
         self.coordinates_label = tk.Label(root, textvariable=self.coordinates_text)
@@ -164,14 +179,86 @@ class ImageSelectorApp:
         # Bind the closing event
         self.root.protocol("WM_DELETE_WINDOW", self.on_closing)
     
+    @staticmethod
+    def to_pil(image):
+        """uint8 image -> colormapped PIL image."""
+        colored_img = cv2.applyColorMap(image, cv2.COLORMAP_VIRIDIS)
+        return Image.fromarray(cv2.cvtColor(colored_img, cv2.COLOR_BGR2RGB))
+
+    def grab_loop(self):
+        """Background thread: take frames while not frozen, keep only the newest."""
+        import time
+        while not self.closing:
+            if self.frozen:
+                time.sleep(0.05)
+                continue
+            try:
+                img = self.frame_source()
+            except Exception as e:
+                print(f'Live preview stopped: {e}')
+                self.frozen = True
+                continue
+            if self.frozen or self.closing:
+                continue   # frozen while this frame was taken: keep the frozen image
+            try:
+                self.frames.get_nowait()
+            except queue.Empty:
+                pass
+            self.frames.put(img)
+
+    def poll_frames(self):
+        if self.closing:
+            return
+        try:
+            img = self.frames.get_nowait()
+        except queue.Empty:
+            img = None
+        if img is not None and not self.frozen:
+            self.set_image(img)
+            self.frame_count += 1
+            self.live_text.set(f"LIVE (frame {self.frame_count})")
+        self.root.after(100, self.poll_frames)
+
+    def set_image(self, image):
+        """Replace the picture, keeping the zoom, the position and the rectangles."""
+        self.original_image = self.to_pil(image)
+        w, h = int(self.original_image.width * self.zoom_factor), int(self.original_image.height * self.zoom_factor)
+        self.image = self.original_image.resize((w, h), Image.Resampling.BILINEAR)
+        self.photo = ImageTk.PhotoImage(self.image)
+        self.canvas.itemconfig(self.image_id, image=self.photo)
+        self.canvas.tag_lower(self.image_id)   # rectangles stay on top
+
+    def toggle_freeze(self):
+        self.frozen = not self.frozen
+        if self.frozen:
+            # drop a frame that may still be waiting, so the frozen picture stays as it is now
+            try:
+                self.frames.get_nowait()
+            except queue.Empty:
+                pass
+            self.freeze_button.config(text="Live", bg='green')
+            self.live_text.set(f"FROZEN (frame {self.frame_count})")
+        else:
+            self.freeze_button.config(text="Freeze", bg='gray25')
+            self.live_text.set("LIVE")
+
+    def stop_live(self):
+        """Stop the background thread and wait until the camera is free."""
+        self.closing = True
+        if self.grab_thread is not None:
+            self.grab_thread.join(timeout=30)
+
     def on_closing(self):
        # Add any cleanup or confirmation logic here
+       self.stop_live()
        self.root.destroy()
        
     def save_image(self):
         
         # Save the current state of the canvas, including the image and rectangle coordinates
-        save_name = tk.simpledialog.askstring("Input", "Enter the name of the save file full path (example: C:/Anej/LC.png)")
+        #save_name = tk.simpledialog.askstring("Input", "Enter the name of the save file full path (example: C:/Anej/LC.png)")
+        
+        save_name = simpledialog.askstring("Input", "Enter the name of the save file full path (example: C:/Anej/LC.png)")
         
         if save_name:
             # Save the canvas content as an image
@@ -251,6 +338,8 @@ class ImageSelectorApp:
                 crossed  = True
             
             if crossed:
+                self.offset_x = 0
+                self.offset_y = 0
                 # Delete rectangles
                 for rect_name, values in self.rectangles.items():
                     # Delete previous rectangles
@@ -346,7 +435,8 @@ class ImageSelectorApp:
             rectangle_coords =  self.scale_coord_to_og((self.start_x, self.start_y, self.end_x, self.end_y))
             
             #What's the name of rectangle
-            rectangle_name = tk.simpledialog.askstring("Input", "Enter the name for the rectangle (without spaces):")
+            #rectangle_name = tk.simpledialog.askstring("Input", "Enter the name for the rectangle (without spaces):")
+            rectangle_name = simpledialog.askstring("Input", "Enter the name for the rectangle (without spaces):")
             
 
         
@@ -383,7 +473,8 @@ class ImageSelectorApp:
                 start_xy = values['top left']
                 end_xy = values['bottom right']
                 print(f"Rectangle {idx + 1}: Top-left {start_xy}, Bottom-right {end_xy}")
-        # Close the window
+        # Close the window (after the live preview released the camera)
+        self.stop_live()
         self.root.destroy()
     
     def on_mousewheel(self, event):

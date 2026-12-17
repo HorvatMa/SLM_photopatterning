@@ -22,7 +22,10 @@ import time
 from Calibration import SLMcalibration #Custom module to communicate with SLM
 import VISA_connection #Custom module to communicate with the laser
 from filtermount import ELL6Bmanager #Custom module to communicate with the Thorlabs ELL6B filter mount
-from paths import CALIBRATION_FOLDER, PATTERNS_FOLDER, OPTIMIZED_STRUCTURES_FOLDER #Data folders on the external disk (set in paths.py)
+from paths import CALIBRATION_FOLDER, PATTERNS_FOLDER, OPTIMIZED_STRUCTURES_FOLDER, DATA_ROOT #Data folders on the external disk (set in paths.py)
+import live_correction as lc #Closed-loop correction of the SLM pattern with the polarization camera
+
+LIVE_CORRECTION_FOLDER = os.path.join(DATA_ROOT, 'live_correction') #Registrations and correction runs (images, history)
 
 
 
@@ -35,6 +38,14 @@ DEFAULT_VALUES  = {'min_bit': 0,
                     'min_angle': 0,
                     'max_angle': 359,
                     'lamb': 1.0}
+
+# Live correction defaults (camera exposure in ms, frames averaged per measurement, ...)
+CORRECTION_DEFAULTS = {'exposure_ms': 500,
+                       'n_average': 2,
+                       'gain': 0.6,
+                       'iterations': 10,
+                       'sigma': 1.0,
+                       'edge_threshold': 8.0}
 
 ###### THESE PARAMETERS NEED TO BE ADJUSTED IF YOU CHANGE THE SETUP A BIT ######
 
@@ -110,6 +121,73 @@ class Worker(QtCore.QObject):
 
 
 
+class CameraWorker(QtCore.QObject):
+    """
+    Runs the camera jobs (snapshot, registration, live correction) in a thread, so the GUI stays responsive.
+    Results are sent back with signals; the GUI plots them.
+    """
+
+    log_signal = QtCore.pyqtSignal(str)
+    image_signal = QtCore.pyqtSignal(object)       # dict for plotting (registration frame / snapshot / iteration)
+    finished_signal = QtCore.pyqtSignal(object)    # result of the job
+    error_signal = QtCore.pyqtSignal(str)
+
+    def __init__(self, job, hardware, **kwargs):
+        super().__init__()
+        self.job = job
+        self.hw = hardware
+        self.kwargs = kwargs
+        self.stop_requested = False
+
+    def run(self):
+        try:
+            result = getattr(self, 'run_' + self.job)(**self.kwargs)
+            self.finished_signal.emit(result)
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self.error_signal.emit(str(e))
+
+    def run_snapshot(self):
+        s, mx = self.hw.measure()
+        self.image_signal.emit({'kind': 'snapshot', 'psi': lc.psi_from_stokes(s), 'maxint': mx})
+        return None
+
+    def run_register(self, out_folder):
+        def frame_cb(name, mask, s, mx):
+            self.image_signal.emit({'kind': 'registration', 'name': name, 'mask': mask, 'psi': lc.psi_from_stokes(s), 'maxint': mx})
+
+        reg, raw = lc.register(self.hw.show, self.hw.measure, log=self.log_signal.emit, frame_callback=frame_cb)
+        os.makedirs(out_folder, exist_ok=True)
+        stamp = time.strftime('%Y%m%d_%H%M%S')
+        reg.save(os.path.join(out_folder, f'registration_{stamp}.npz'))
+        reg.save(os.path.join(out_folder, 'registration_latest.npz'))
+        lc.save_registration_png(os.path.join(out_folder, f'registration_{stamp}.png'), raw, reg)
+        self.log_signal.emit(f'Registration saved to {out_folder}')
+        return reg
+
+    def run_correct(self, corrector, iterations, run_dir, name):
+        os.makedirs(run_dir, exist_ok=True)
+
+        def it_cb(res, mx):
+            res = dict(res)
+            res['kind'] = 'iteration'
+            res['level'] = lc.camera_level(mx, corrector.inside)
+            self.image_signal.emit(res)
+            try:
+                lc.save_iteration_png(os.path.join(run_dir, f"iter_{res['iteration']:02d}.png"), corrector, res,
+                                      f"{name}: iteration {res['iteration']}, rms {res['rms']:.2f} deg")
+            except Exception as e:
+                self.log_signal.emit(f'Could not save the iteration image: {e}')
+
+        best = lc.run_correction(corrector, self.hw.show, self.hw.measure, iterations=iterations,
+                                 log=self.log_signal.emit, iteration_callback=it_cb,
+                                 stop_flag=lambda: self.stop_requested)
+        return best
+
+
+
+
 class Ui_SLMcontroller(object):
     def setupUi(self, SLMcontroller):
 
@@ -134,6 +212,19 @@ class Ui_SLMcontroller(object):
         # Images currently shown on the canvas, used for the hover readout: {axes: (data, label)}
         self.hover_images = {}
 
+        # Live correction: the camera is connected only when the user clicks "Connect camera"
+        self.cam_connected = False
+        self.cam_thread = None
+        self.cam_worker = None
+        self.corrector = None
+        self.registration = None
+        latest_reg = os.path.join(LIVE_CORRECTION_FOLDER, 'registration_latest.npz')
+        if os.path.isfile(latest_reg):
+            try:
+                self.registration = lc.Registration.load(latest_reg)
+            except Exception as e:
+                print(f'Could not load the last registration: {e}')
+
 
 
         SLMcontroller.setObjectName("SLMcontroller")
@@ -145,10 +236,18 @@ class Ui_SLMcontroller(object):
         self.main_layout = QtWidgets.QHBoxLayout(self.centralwidget)
 
         self.controlsWidget = QtWidgets.QWidget(self.centralwidget)
-        self.controlsWidget.setMaximumWidth(560)
         self.grid_layout = QtWidgets.QGridLayout(self.controlsWidget)
         self.grid_layout.setContentsMargins(0, 0, 0, 0)
-        self.main_layout.addWidget(self.controlsWidget)
+
+        # The controls are in a scroll area, so they fit also on a small screen
+        self.controlsScroll = QtWidgets.QScrollArea(self.centralwidget)
+        self.controlsScroll.setWidget(self.controlsWidget)
+        self.controlsScroll.setWidgetResizable(True)
+        self.controlsScroll.setFrameShape(QFrame.NoFrame)
+        self.controlsScroll.setMinimumWidth(560)
+        self.controlsScroll.setMaximumWidth(580)
+        self.controlsScroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        self.main_layout.addWidget(self.controlsScroll)
 
 
 
@@ -314,12 +413,106 @@ class Ui_SLMcontroller(object):
 
 
 
+        ######################## LIVE CORRECTION ########################
+
+        self.correction_label = QtWidgets.QLabel(self.controlsWidget)
+        self.correction_label.setObjectName("correction_label")
+        self.grid_layout.addWidget(self.correction_label, 4, 0, 1, 5)
+
+        self.correctionFrame = QFrame(self.controlsWidget)
+        self.correctionFrame.setFrameShape(QFrame.StyledPanel)
+        self.correctionFrame.setFrameShadow(QFrame.Sunken)
+        self.correctionFrame.setStyleSheet(FRAME_STYLE)
+        self.correctionLayout = QtWidgets.QVBoxLayout(self.correctionFrame)
+
+        # --- Camera row: connect, exposure, frames, snapshot ---
+        self.cameraLayout = QtWidgets.QHBoxLayout()
+        self.cam_connect_button = QtWidgets.QPushButton("Connect camera", self.correctionFrame)
+        self.cam_connect_button.clicked.connect(self.connectCamera)
+        self.cameraLayout.addWidget(self.cam_connect_button)
+        self.cameraLayout.addWidget(QtWidgets.QLabel("Exposure", self.correctionFrame))
+        self.exposureSpin = QtWidgets.QDoubleSpinBox(self.correctionFrame)
+        self.exposureSpin.setRange(0.01, 30000)
+        self.exposureSpin.setDecimals(2)
+        self.exposureSpin.setValue(CORRECTION_DEFAULTS['exposure_ms'])
+        self.exposureSpin.setSuffix(" ms")
+        self.exposureSpin.editingFinished.connect(self.setCameraExposure)
+        self.cameraLayout.addWidget(self.exposureSpin)
+        self.cameraLayout.addWidget(QtWidgets.QLabel("Frames", self.correctionFrame))
+        self.nAverageSpin = QtWidgets.QSpinBox(self.correctionFrame)
+        self.nAverageSpin.setRange(1, 20)
+        self.nAverageSpin.setValue(CORRECTION_DEFAULTS['n_average'])
+        self.cameraLayout.addWidget(self.nAverageSpin)
+        self.snapshot_button = QtWidgets.QPushButton("Snapshot", self.correctionFrame)
+        self.snapshot_button.setToolTip("Take one camera image of what is on the SLM now and plot the polarization angle and intensity")
+        self.snapshot_button.clicked.connect(self.takeSnapshot)
+        self.cameraLayout.addWidget(self.snapshot_button)
+        self.correctionLayout.addLayout(self.cameraLayout)
+
+        # --- Registration row ---
+        self.registrationLayout = QtWidgets.QHBoxLayout()
+        self.register_button = QtWidgets.QPushButton("Register SLM → camera", self.correctionFrame)
+        self.register_button.setToolTip("Show test patterns on the SLM and measure where every SLM pixel is on the camera (~20 s)")
+        self.register_button.clicked.connect(self.startRegistration)
+        self.registrationLayout.addWidget(self.register_button)
+        self.registration_status = QtWidgets.QLabel(self.correctionFrame)
+        self.registration_status.setWordWrap(True)
+        self.registrationLayout.addWidget(self.registration_status, stretch=1)
+        self.correctionLayout.addLayout(self.registrationLayout)
+
+        # --- Loop settings ---
+        self.corrSettingsLayout = QtWidgets.QGridLayout()
+        self.gainSpin = QtWidgets.QDoubleSpinBox(self.correctionFrame)
+        self.gainSpin.setRange(0.05, 1.0); self.gainSpin.setSingleStep(0.05); self.gainSpin.setValue(CORRECTION_DEFAULTS['gain'])
+        self.gainSpin.setToolTip("Fraction of the measured error corrected per iteration (lower = slower but more stable)")
+        self.iterSpin = QtWidgets.QSpinBox(self.correctionFrame)
+        self.iterSpin.setRange(1, 100); self.iterSpin.setValue(CORRECTION_DEFAULTS['iterations'])
+        self.iterSpin.setToolTip("Maximum number of iterations (it stops earlier when the error stops improving)")
+        self.sigmaSpin = QtWidgets.QDoubleSpinBox(self.correctionFrame)
+        self.sigmaSpin.setRange(0.0, 20.0); self.sigmaSpin.setSingleStep(0.5); self.sigmaSpin.setValue(CORRECTION_DEFAULTS['sigma'])
+        self.sigmaSpin.setToolTip("Smoothing of the error map, in camera superpixels (1 superpixel ~ 1.8 SLM pixels)")
+        self.edgeSpin = QtWidgets.QDoubleSpinBox(self.correctionFrame)
+        self.edgeSpin.setRange(0.0, 90.0); self.edgeSpin.setValue(CORRECTION_DEFAULTS['edge_threshold'])
+        self.edgeSpin.setToolTip("Where the wanted angle changes faster than this (deg per superpixel), the measured error is "
+                                 "mostly optical blur and is not used - the correction there is filled in from around. 0 = off")
+        for k, (label, w) in enumerate([("Gain", self.gainSpin), ("Max iterations", self.iterSpin),
+                                        ("Smoothing σ", self.sigmaSpin), ("Edge limit (deg/px)", self.edgeSpin)]):
+            self.corrSettingsLayout.addWidget(QtWidgets.QLabel(label, self.correctionFrame), k // 2, 2 * (k % 2))
+            self.corrSettingsLayout.addWidget(w, k // 2, 2 * (k % 2) + 1)
+        self.correctionLayout.addLayout(self.corrSettingsLayout)
+
+        # --- Start / stop row ---
+        self.corrRunLayout = QtWidgets.QHBoxLayout()
+        self.correct_button = QtWidgets.QPushButton("Correct selected pattern", self.correctionFrame)
+        self.correct_button.setIcon(SLMcontroller.style().standardIcon(QStyle.SP_MediaPlay))
+        self.correct_button.setToolTip("Start from the pattern selected in the SLM pattern list and correct it with the camera")
+        self.correct_button.clicked.connect(self.startCorrection)
+        self.corrRunLayout.addWidget(self.correct_button)
+        self.stop_correction_button = QtWidgets.QPushButton("Stop", self.correctionFrame)
+        self.stop_correction_button.setIcon(SLMcontroller.style().standardIcon(QStyle.SP_MediaStop))
+        self.stop_correction_button.clicked.connect(self.stopCorrection)
+        self.corrRunLayout.addWidget(self.stop_correction_button)
+        self.correctionLayout.addLayout(self.corrRunLayout)
+
+        # --- Log ---
+        self.corr_log = QtWidgets.QPlainTextEdit(self.correctionFrame)
+        self.corr_log.setReadOnly(True)
+        self.corr_log.setMaximumHeight(110)
+        self.corr_log.setStyleSheet("QPlainTextEdit { background-color: rgb(30, 30, 30); color: rgb(200, 200, 200); font-family: Consolas, monospace; font-size: 9pt; }")
+        self.correctionLayout.addWidget(self.corr_log)
+
+        self.grid_layout.addWidget(self.correctionFrame, 5, 0, 1, 5)
+        self.updateCorrectionControls()
+
+
+
+
         ######################## LED DIODE ########################
 
         # Create the label for the diode frame (outside the frame)
         self.laser_label = QtWidgets.QLabel(self.controlsWidget)
         self.laser_label.setObjectName("laser_label")
-        self.grid_layout.addWidget(self.laser_label, 4, 0, 1, 5)
+        self.grid_layout.addWidget(self.laser_label, 6, 0, 1, 5)
 
         # Create a frame for laser control (spinbox, slider, buttons)
         self.laserControlFrame = QFrame(self.controlsWidget)
@@ -393,7 +586,7 @@ class Ui_SLMcontroller(object):
 
         self.laserControlLayout.addLayout(self.timed_illumination_layout)
 
-        self.grid_layout.addWidget(self.laserControlFrame, 5, 0, 1, 5)
+        self.grid_layout.addWidget(self.laserControlFrame, 7, 0, 1, 5)
 
 
 
@@ -403,7 +596,7 @@ class Ui_SLMcontroller(object):
         # Create the label for the Elliptec frame (outside the frame)
         self.elliptec_label = QtWidgets.QLabel(self.controlsWidget)
         self.elliptec_label.setObjectName("elliptec_label")
-        self.grid_layout.addWidget(self.elliptec_label, 6, 0, 1, 5)
+        self.grid_layout.addWidget(self.elliptec_label, 8, 0, 1, 5)
 
         # Create a frame for the Elliptec connection controls
         self.elliptecFrame = QFrame(self.controlsWidget)
@@ -470,10 +663,10 @@ class Ui_SLMcontroller(object):
         # Initialize as disconnected (also disables the position buttons)
         self.setElliptecStatus(connected=False)
 
-        self.grid_layout.addWidget(self.elliptecFrame, 7, 0, 1, 5)
+        self.grid_layout.addWidget(self.elliptecFrame, 9, 0, 1, 5)
 
         # Push all the sections to the top
-        self.grid_layout.setRowStretch(8, 1)
+        self.grid_layout.setRowStretch(10, 1)
 
 
 
@@ -519,6 +712,7 @@ class Ui_SLMcontroller(object):
         SLMcontroller.setWindowTitle(_translate("SLMcontroller", "SLM controller"))
         self.minimize_label.setText(_translate("SLMcontroller", "<html><head/><body><p align=\"center\"><span style=\" font-weight:600;\">Minimize pattern</span></p></body></html>"))
         self.file_selection_label.setText(_translate("SLMcontroller", "<html><head/><body><p align=\"center\"><span style=\" font-weight:600;\">SLM pattern file</span></p></body></html>"))
+        self.correction_label.setText(_translate("SLMcontroller", "<html><head/><body><p align=\"center\"><span style=\" font-weight:600;\">Live correction with the camera</span></p></body></html>"))
         self.laser_label.setText(_translate("SLMcontroller", "<html><head/><body><p align=\"center\"><span style=\" font-weight:600;\">LED diode controller</span></p></body></html>"))
         self.elliptec_label.setText(_translate("SLMcontroller", "<html><head/><body><p align=\"center\"><span style=\" font-weight:600;\">Thorlabs Elliptec (ELL6B) filter mount</span></p></body></html>"))
         self.OFF_button.setText(_translate("SLMcontroller", "OFF"))
@@ -635,6 +829,9 @@ class Ui_SLMcontroller(object):
             # If a file is selected, update the lineEdit to show the file path
             self.fileLine.setText(file)
             print(f"\n Selected file: {file}")
+
+            # Name the optimized structure like the pattern (you can still change it before minimizing)
+            self.nameOptimized.setText(Path(file).stem)
 
             #Plot the selected file
             self.plotImages([(np.load(file), "Chosen pattern", "Angle of the polarization", 0, 360, 'plasma')])
@@ -804,6 +1001,214 @@ class Ui_SLMcontroller(object):
 
 
 
+
+    ######################## LIVE CORRECTION ########################
+
+    def logCorrection(self, message):
+        """Append a timestamped line to the live correction log (and the console)."""
+        print(message)
+        self.corr_log.appendPlainText(f"[{time.strftime('%H:%M:%S')}] {message}")
+        self.corr_log.verticalScrollBar().setValue(self.corr_log.verticalScrollBar().maximum())
+
+    def updateCorrectionControls(self):
+        """Enable/disable the live correction buttons depending on the camera, registration and a running job."""
+        busy = self.cam_thread is not None
+        connected = self.cam_connected
+        self.cam_connect_button.setText("Disconnect camera" if connected else "Connect camera")
+        self.cam_connect_button.setEnabled(not busy)
+        self.snapshot_button.setEnabled(connected and not busy)
+        self.register_button.setEnabled(connected and not busy)
+        self.correct_button.setEnabled(connected and not busy and self.registration is not None)
+        self.stop_correction_button.setEnabled(busy)
+        self.pushButton.setEnabled(not busy)   # "Show" would fight with the loop for the SLM
+        if self.registration is None:
+            self.registration_status.setText("No registration yet - register before correcting.")
+        else:
+            self.registration_status.setText(self.registration.flips)
+
+    def connectCamera(self):
+        """Connect / disconnect the polarization camera."""
+        if self.cam_connected:
+            self.cal.close_camera()
+            self.cam_connected = False
+            self.logCorrection("Camera disconnected.")
+        else:
+            try:
+                self.statusbar.showMessage("Connecting the camera...")
+                QtWidgets.QApplication.processEvents()
+                self.cal.init_camera(exposure_time=self.exposureSpin.value() * 1000.)
+                self.cam_connected = True
+                self.logCorrection(f"Camera connected, exposure {self.cal.exposure_time / 1000.:.2f} ms.")
+                self.statusbar.showMessage("Camera connected")
+            except Exception as e:
+                self.cam_connected = False
+                self.statusbar.showMessage("Camera connection failed.")
+                self.show_error("Camera error", f"Could not connect the camera:\n{e}")
+        self.updateCorrectionControls()
+
+    def setCameraExposure(self):
+        if self.cam_connected and self.cam_thread is None:
+            us = max(self.exposureSpin.value() * 1000., 7.0)
+            self.cal.cam.ExposureTime.SetValue(min(us, self.cal.cam.ExposureTime.GetMax()))
+            self.logCorrection(f"Exposure set to {self.cal.exposure_time / 1000.:.2f} ms.")
+
+    def startCameraJob(self, job, **kwargs):
+        """Run snapshot / register / correct in a worker thread."""
+        self.setCameraExposure()
+        hw = lc.Hardware(self.cal, n_average=self.nAverageSpin.value(), settle=1.1)
+        self.cam_worker = CameraWorker(job, hw, **kwargs)
+        self.cam_thread = QtCore.QThread()
+        self.cam_worker.moveToThread(self.cam_thread)
+        self.cam_worker.log_signal.connect(self.logCorrection)
+        self.cam_worker.image_signal.connect(self.onCameraImage)
+        self.cam_worker.finished_signal.connect(self.onCameraFinished)
+        self.cam_worker.error_signal.connect(self.onCameraError)
+        self.cam_thread.started.connect(self.cam_worker.run)
+        self.cam_thread.start()
+        self.updateCorrectionControls()
+
+    def stopCameraThread(self):
+        job = self.cam_worker.job if self.cam_worker else None
+        if self.cam_thread is not None:
+            self.cam_thread.quit()
+            self.cam_thread.wait()
+        self.cam_thread = None
+        self.updateCorrectionControls()
+        return job
+
+    def takeSnapshot(self):
+        self.startCameraJob('snapshot')
+
+    def startRegistration(self):
+        self.logCorrection("Registration: showing test patterns on the SLM...")
+        self.statusbar.showMessage("Registering the SLM on the camera...")
+        self.startCameraJob('register', out_folder=LIVE_CORRECTION_FOLDER)
+
+    def startCorrection(self):
+        selected = self.comboBox.currentText()
+        if not selected:
+            self.show_error("No pattern", "Select the pattern to correct in the SLM pattern list.")
+            return
+        path = os.path.join(self.current_directory, selected)
+        try:
+            data = np.load(path)
+            psi_wanted, bits0 = data['psi_wanted'], data['optimal_bits']
+            bit_b = (int(self.minBit.text()), int(self.maxBit.text()))
+        except Exception as e:
+            self.show_error("Invalid pattern", f"Could not read {path}:\n{e}")
+            return
+
+        calib = self.calibrationLine.text()
+        if os.path.isfile(calib):
+            slope = lc.slope_from_calibration(calib, bit_b)
+            self.logCorrection(f"Slope {slope:.3f} deg/bit from {os.path.basename(calib)}")
+        else:
+            slope = lc.DEFAULT_SLOPE
+            self.logCorrection(f"No calibration file selected - using the default slope {slope} deg/bit")
+
+        self.statusbar.showMessage("Preparing the correction...")
+        QtWidgets.QApplication.processEvents()
+        self.corrector = lc.LiveCorrector(psi_wanted, bits0, self.registration, slope=slope,
+                                          gain=self.gainSpin.value(), sigma=self.sigmaSpin.value(),
+                                          bit_b=bit_b, edge_threshold=self.edgeSpin.value())
+        self.correction_source = path
+        self.correction_name = os.path.splitext(selected)[0]
+        self.correction_run_dir = os.path.join(LIVE_CORRECTION_FOLDER, f"{self.correction_name}_{time.strftime('%Y%m%d_%H%M%S')}")
+        self.logCorrection(f"Correcting {selected} (bits {bit_b[0]}-{bit_b[1]}, gain {self.gainSpin.value()}, "
+                           f"max {self.iterSpin.value()} iterations). Images: {self.correction_run_dir}")
+        self.statusbar.showMessage("Live correction running...")
+        self.startCameraJob('correct', corrector=self.corrector, iterations=self.iterSpin.value(),
+                            run_dir=self.correction_run_dir, name=self.correction_name)
+
+    def stopCorrection(self):
+        if self.cam_worker is not None:
+            self.cam_worker.stop_requested = True
+            self.logCorrection("Stopping after this iteration...")
+
+    def onCameraImage(self, d):
+        kind = d['kind']
+        if kind == 'snapshot':
+            self.plotImages([(d['psi'], "Camera: polarization angle", "psi (deg)", -90, 90, 'twilight'),
+                             (d['maxint'], "Camera: max intensity", "intensity (1 = saturated)", 0, 1, 'inferno')])
+        elif kind == 'registration':
+            self.plotImages([(d['mask'].astype(float), f"SLM: {d['name']}", "bit A / B", 0, 1, 'gray'),
+                             (d['psi'], "Camera: polarization angle", "psi (deg)", -90, 90, 'twilight')])
+        elif kind == 'iteration':
+            self.plotCorrection(d)
+            self.statusbar.showMessage(f"Live correction: iteration {d['iteration']}, rms error {d['rms']:.2f} deg")
+
+    def plotCorrection(self, res):
+        """Target, measured angle, error and the RMS error per iteration."""
+        cor = self.corrector
+        rows, cols = np.nonzero(cor.inside)
+        crop = (slice(rows.min(), rows.max() + 1), slice(cols.min(), cols.max() + 1))
+        self.figure.clear()
+        self.hover_images = {}
+        panels = [(np.where(cor.inside, cor.target_cam, np.nan)[crop], "Target (camera)", "psi (deg)", -90, 90, 'twilight'),
+                  (np.where(cor.inside, res['psi'], np.nan)[crop], f"Measured, iteration {res['iteration']}", "psi (deg)", -90, 90, 'twilight'),
+                  (res['err'][crop], f"Error, rms {res['rms']:.2f} deg", "error (deg)", -5, 5, 'RdBu_r')]
+        for i, (data, title, label, vmin, vmax, cmap) in enumerate(panels):
+            ax = self.figure.add_subplot(2, 2, i + 1)
+            im = ax.imshow(data, vmin=vmin, vmax=vmax, cmap=cmap)
+            cbar = self.figure.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            cbar.set_label(label, rotation=270, labelpad=15)
+            ax.set_title(title)
+            self.hover_images[ax] = (data, label)
+        ax = self.figure.add_subplot(2, 2, 4)
+        h = cor.history
+        ax.plot([x['iteration'] for x in h], [x['rms'] for x in h], 'o-', label='rms')
+        ax.plot([x['iteration'] for x in h], [x['p95'] for x in h], 's--', label='95% of |error| below')
+        ax.set_xlabel('iteration'); ax.set_ylabel('error (deg)'); ax.set_ylim(bottom=0)
+        ax.grid(alpha=0.3); ax.legend()
+        ax.set_title(f"camera level {res.get('level', np.nan):.2f}")
+        self.figure.tight_layout()
+        self.canvas.draw()
+
+    def onCameraError(self, message):
+        job = self.stopCameraThread()
+        self.logCorrection(f"ERROR ({job}): {message}")
+        self.statusbar.showMessage(f"{job} failed.")
+        self.show_error("Camera job failed", f"{job} failed:\n{message}")
+
+    def onCameraFinished(self, result):
+        job = self.stopCameraThread()
+        if job == 'register':
+            self.registration = result
+            self.updateCorrectionControls()
+            self.statusbar.showMessage("Registration done.")
+            if result.residual > 2 or result.info.get('n_squares', 35) != len(lc.registration_grid()[0]):
+                QMessageBox.warning(None, "Registration", "Not all test squares were found or the fit is poor. "
+                                    "Check the light, the exposure and the focus, and register again.")
+        elif job == 'correct':
+            self.finishCorrection(result)
+        else:
+            self.statusbar.showMessage("Snapshot taken.")
+
+    def finishCorrection(self, best_bits):
+        """Save the corrected pattern next to the other optimized structures and select it."""
+        cor = self.corrector
+        base = self.correction_name if self.correction_name.endswith('_corrected') else self.correction_name + '_corrected'
+        save_path = Path(OPTIMIZED_STRUCTURES_FOLDER) / (base + '.npz')
+        k = 2
+        while save_path.exists():
+            save_path = Path(OPTIMIZED_STRUCTURES_FOLDER) / f'{base}_{k}.npz'
+            k += 1
+        extra = dict(start_bits=np.load(self.correction_source)['optimal_bits'], source=self.correction_source,
+                     rms_history=np.array([h['rms'] for h in cor.history]),
+                     registration_L=cor.reg.L, registration_t=cor.reg.t)
+        np.savez(save_path, psi_wanted=cor.psi_wanted, optimal_bits=best_bits, **extra)
+        np.savez(os.path.join(self.correction_run_dir, save_path.name), psi_wanted=cor.psi_wanted, optimal_bits=best_bits, **extra)
+        self.logCorrection(f"Saved {save_path}")
+
+        self.loadFilesToComboBox()
+        self.comboBox.setCurrentText(save_path.name)
+        self.psi_data = cor.psi_wanted
+        start, best = cor.history[0]['rms'], cor.best_rms
+        self.statusbar.showMessage(f"Correction done: rms {start:.2f} -> {best:.2f} deg. Saved {save_path.name}")
+        QMessageBox.information(None, "Live correction finished",
+                                f"RMS error {start:.2f} deg -> {best:.2f} deg.\n\n"
+                                f"The best pattern is on the SLM now and saved as\n{save_path}\n\n"
+                                f"Cover the camera before the full-power exposure.")
 
     ######################## TIMED ILLUMINATION ########################
 

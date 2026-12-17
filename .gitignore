@@ -23,3 +23,6 @@ SLM_scan_files/
 SLM_patterns/
 SLM_optimized_structures/
 data/
+
+# Installers (e.g. the FLIR Spinnaker/PySpin wheel): download them from the vendor, never commit them
+*.whl

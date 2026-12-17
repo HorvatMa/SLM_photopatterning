@@ -147,8 +147,9 @@ The SLM works with any graphics card (Intel/AMD/NVIDIA); NVIDIA is only needed f
    in **degrees, 0–360**, saved as `.npy` into `SLM_patterns/`. The file has helper functions for lines, splay/bend
    defects, text, sinusoidal patterns, etc.
 2. **Calibrate** (`calibration_run.py`). Do this once per setup or wavelength, or when the optics change:
-   - the SLM shows a uniform image, the camera takes a frame and you **select the SLM area (ROI)** with the mouse
-     in a Tk window (`RectangleFinder_v2.py`)
+   - the SLM shows a uniform image and you **select the SLM area (ROI)** with the mouse in a Tk window
+     (`RectangleFinder_v2.py`). The camera image there is **live**; the rectangle stays in place while the image updates,
+     and **Freeze** stops the updates
    - the program sets every bit (default `0..1022` in steps of 2) on the whole SLM, waits 1.1 s for the SLM to respond,
      averages `n_average` frames, optionally Gaussian-smooths them, and stores the normalized Stokes parameters for every ROI pixel
    - output: `<name>.dat` (big array) + `<name>_info.npz` (metadata) in `SLM_scan_files/`
@@ -157,7 +158,8 @@ The SLM works with any graphics card (Intel/AMD/NVIDIA); NVIDIA is only needed f
    measured (S1, S2) is closest to the wanted `(cos 2ψ, sin 2ψ)`, with a smoothness term weighted by λ.
    The result is saved as `<name>.npz` in `SLM_optimized_structures/` and plotted.
 4. **Show** (GUI, *SLM pattern file* section): the new file is already selected in the list; **Show** sends it to the SLM.
-5. **Live correction** (GUI, *Live correction with the camera* section, optional but recommended). The minimizer only uses the
+5. **Live correction** (GUI, *Camera & correction* tab, optional but recommended; the tab also has a **Live view** of the
+   AoLP next to the wanted pattern). The minimizer only uses the
    calibration, so drift, pixel crosstalk and non-uniformity are not corrected. The camera looks at the sample plane, so it can
    measure the real result and correct it:
    - LED on with the **ND filter in**, then **Connect camera** (exposure 500 ms; the "camera level" in the log should be about 0.3–0.9).

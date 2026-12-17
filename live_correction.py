@@ -266,6 +266,23 @@ def fit_registration(raw, log=print):
 
 ######################## CORRECTION ########################
 
+def target_on_camera(psi_wanted, reg):
+    """
+    The wanted pattern (0-360 deg, SLM pixels) as the camera should see it: angle per camera
+    superpixel (camera convention), sampled through the Stokes vector so it is blurred a bit
+    like the optics do and the 180 deg wrap is handled. Returns (target_cam, inside), where
+    inside marks the camera superpixels that show the SLM.
+    """
+    tgt = np.radians(2 * target_camera_angle(psi_wanted))
+    slm_rc = reg.slm_coords_of_camera()
+    coords = [slm_rc[..., 0], slm_rc[..., 1]]
+    c2 = ndimage.map_coordinates(np.cos(tgt), coords, order=1, mode='nearest')
+    s2 = ndimage.map_coordinates(np.sin(tgt), coords, order=1, mode='nearest')
+    inside = ((slm_rc[..., 0] >= 0) & (slm_rc[..., 0] <= SLM_H - 1) &
+              (slm_rc[..., 1] >= 0) & (slm_rc[..., 1] <= SLM_W - 1))
+    return 0.5 * np.degrees(np.arctan2(s2, c2)), inside
+
+
 def nan_gaussian(values, weights, sigma):
     """Weighted Gaussian smoothing (normalized convolution). Returns (smoothed, smoothed weights)."""
     v = np.where(weights > 0, np.nan_to_num(values) * weights, 0.)
@@ -307,16 +324,8 @@ class LiveCorrector:
         self.best_bits = self.bits.copy()
         self.best_rms = np.inf
 
-        # ---- target on the camera grid (blurred like the optics do, via the Stokes vector) ----
-        tgt = np.radians(2 * target_camera_angle(self.psi_wanted))
-        slm_rc = reg.slm_coords_of_camera()
-        coords = [slm_rc[..., 0], slm_rc[..., 1]]
-        c2 = ndimage.map_coordinates(np.cos(tgt), coords, order=1, mode='nearest')
-        s2 = ndimage.map_coordinates(np.sin(tgt), coords, order=1, mode='nearest')
-        self.target_cam = 0.5 * np.degrees(np.arctan2(s2, c2))
-
-        inside = ((slm_rc[..., 0] >= 0) & (slm_rc[..., 0] <= SLM_H - 1) &
-                  (slm_rc[..., 1] >= 0) & (slm_rc[..., 1] <= SLM_W - 1))
+        # ---- target on the camera grid ----
+        self.target_cam, inside = target_on_camera(self.psi_wanted, reg)
         self.inside = inside
         weight = ndimage.binary_erosion(inside, iterations=border) if border else inside.copy()
 

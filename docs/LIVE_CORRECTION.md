@@ -30,11 +30,23 @@ On the real setup, the RMS angle error drops from about **1.8–2.0° to about 0
 
 ## 1. Quick start
 
-### In the GUI (`GUI_SLM_v2.py`, section *Live correction with the camera*)
+### In the GUI (`GUI_SLM_v2.py`)
 
-1. LED on (max current), **ND filter in**.
-2. **Connect camera**. Default exposure is 500 ms with 2 frames averaged. Press **Snapshot** to see the camera
-   image (ψ and intensity) of whatever is on the SLM now.
+The GUI has three tabs, each with its controls on the left and its own plot on the right:
+
+| Tab | Contents |
+|---|---|
+| **Pattern** | *Minimize pattern* and *SLM pattern file* (**Show**) |
+| **Camera & correction** | *Polarization camera* (connect, exposure, frames, **Live view**, **Snapshot**), *Registration*, *Live correction* (settings, start/stop, log) |
+| **Illumination** | *LED diode controller* (current, on/off, timed illumination) and the *Elliptec* filter mount |
+
+1. LED on (max current), **ND filter in** (*Illumination* tab).
+2. *Camera & correction* tab: **Connect camera**. Default exposure is 500 ms with 2 frames averaged.
+   **Live view** shows continuously, next to each other: the **wanted pattern** of what is on the SLM now (as the camera
+   should see it, through the registration), the **live AoLP** (angle of linear polarization) and their **difference**, with
+   the RMS difference and the camera level in the status line. It keeps running when you press **Show** in the *Pattern* tab
+   (the wanted panel follows), and the exposure can be changed while it runs. Without a registration it shows the wanted pattern
+   in SLM pixels next to the full camera image. **Snapshot** takes one image (ψ and intensity).
 3. **Register SLM → camera** (~20 s). Do this once per session, or whenever the optics were touched. The status
    line then shows the result, e.g. `not mirrored, rotation 1.30 deg, 0.5582 superpixels per SLM pixel ...`.
 4. Select the pattern in the *SLM pattern file* list (a minimized `.npz`), and select the calibration
@@ -46,7 +58,11 @@ On the real setup, the RMS angle error drops from about **1.8–2.0° to about 0
    `SLM_optimized_structures/` and selected in the list, so **Show** works with it later.
 7. **Cover the camera**, then expose at full power.
 
-![GUI after a correction](img/gui_correction_done.png)
+![Live view](img/gui_live_view.png)
+
+*Live view with the corrected +1 defect on the SLM: wanted, live AoLP, difference (RMS 0.85°).*
+
+Registration and correction need the camera, so they stop the live view first (press **Live view** again afterwards).
 
 ### From the command line
 
@@ -311,7 +327,7 @@ DoLP.*
 | File | What |
 |---|---|
 | `live_correction.py` | everything: helpers, `Hardware` (show/measure on `SLMcalibration`), registration (`register`, `fit_registration`, `Registration`), `LiveCorrector`, `run_correction`, `SimulatedSetup`, plots, command line |
-| `GUI_SLM_v2.py` | *Live correction with the camera* section; the camera jobs run in a `CameraWorker` in a `QThread` (like the minimizer's `Worker`) |
+| `GUI_SLM_v2.py` | *Camera & correction* tab; the camera jobs (live view, snapshot, registration, correction) run in a `CameraWorker` in a `QThread` (like the minimizer's `Worker`), one at a time |
 | `fringing_test.py` | the fringing test of section 5 |
 | `docs/LIVE_CORRECTION.md` | this document |
 
@@ -386,8 +402,22 @@ RMS improved less than 2% for 2 iterations. The defaults of the GUI are in `CORR
 
 ## 9. Other changes on this branch
 
-- **GUI layout:** the control panel is in a scroll area (it got taller). **Show** is disabled while a camera job (snapshot,
-  registration, correction) is running, so they don't fight over the SLM.
+- **GUI layout:** the GUI is split into the tabs *Pattern*, *Camera & correction* and *Illumination* (section 1); every tab has
+  a scrollable control column and its own plot. **Show** is disabled while a snapshot, registration or correction is running
+  (they would fight over the SLM), but not during the live view. Closing the GUI stops the camera jobs and releases the camera.
+- **Live camera view** in the GUI (section 1): wanted pattern | live AoLP | difference.
+- **Calibration ROI selection with a live camera image** (`calibration_run.py` → `Calibration.get_region(live=True)` →
+  `RectangleFinder_v2.ImageSelectorApp(frame_source=...)`): the selection window now shows the camera continuously instead of
+  one snapshot. Frames are taken in a background thread and the newest is shown every 100 ms. The rectangles are kept in image
+  coordinates, so they **stay in the same place from frame to frame** (also when zooming or panning). **Freeze** stops the updates
+  and the camera (the button then says **Live**). Closing the window waits until the camera is free, so the scan can start right
+  away. `get_region(live=False)` gives the old single-snapshot behaviour. Also fixed: when the image was dragged out of the window
+  and snapped back, the stored offset was not reset, so new rectangles were saved at wrong coordinates.
+
+  ![ROI picker, live](img/roi_picker_live.png)
+
+  *The SLM switched from a uniform image to a half pattern after the rectangle was drawn; the live image followed and the
+  rectangle stayed. Then frozen.*
 - **Minimize section:** selecting a pattern `.npy` fills in the *optimized pattern name* with the pattern's file name
   (without `.npy`). It can still be edited before pressing **Minimize**.
 - **README:** the hardware table, workflow (new step 5), data folders and code overview mention the live correction.

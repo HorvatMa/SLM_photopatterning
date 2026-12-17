@@ -18,6 +18,7 @@ import os
 import sys
 import pyvisa as visa
 import time
+from scipy import ndimage
 
 from Calibration import SLMcalibration #Custom module to communicate with SLM
 import VISA_connection #Custom module to communicate with the laser
@@ -138,6 +139,7 @@ class CameraWorker(QtCore.QObject):
         self.hw = hardware
         self.kwargs = kwargs
         self.stop_requested = False
+        self.pending_exposure = None   # set by the GUI to change the exposure between live frames
 
     def run(self):
         try:
@@ -151,6 +153,19 @@ class CameraWorker(QtCore.QObject):
     def run_snapshot(self):
         s, mx = self.hw.measure()
         self.image_signal.emit({'kind': 'snapshot', 'psi': lc.psi_from_stokes(s), 'maxint': mx})
+        return None
+
+    def run_live(self):
+        """Measure continuously until stop_requested."""
+        n = 0
+        while not self.stop_requested:
+            if self.pending_exposure is not None:
+                cam = self.hw.cal.cam
+                cam.ExposureTime.SetValue(min(max(self.pending_exposure, 7.0), cam.ExposureTime.GetMax()))
+                self.pending_exposure = None
+            s, mx = self.hw.measure()
+            self.image_signal.emit({'kind': 'live', 'psi': lc.psi_from_stokes(s), 'maxint': mx, 'n': n, 't': time.time()})
+            n += 1
         return None
 
     def run_register(self, out_folder):
@@ -218,6 +233,10 @@ class Ui_SLMcontroller(object):
         self.cam_worker = None
         self.corrector = None
         self.registration = None
+        self.shown_psi = None          # wanted pattern of what is on the SLM now (for the live view)
+        self.live_plot = None          # handles of the live view images
+        self._live_target = None
+        self._live_target_key = None
         latest_reg = os.path.join(LIVE_CORRECTION_FOLDER, 'registration_latest.npz')
         if os.path.isfile(latest_reg):
             try:
@@ -228,26 +247,20 @@ class Ui_SLMcontroller(object):
 
 
         SLMcontroller.setObjectName("SLMcontroller")
-        SLMcontroller.resize(1200, 900)
+        SLMcontroller.resize(1500, 900)
 
-        # Create the central widget: controls on the left, plot on the right
-        self.centralwidget = QtWidgets.QWidget(SLMcontroller)
+        # The window is split into tabs. Every tab has its controls on the left (scrollable)
+        # and its own plot on the right, so the sections don't have to share one column.
+        self.tabs = QtWidgets.QTabWidget(SLMcontroller)
+        self.centralwidget = self.tabs
         self.centralwidget.setObjectName("centralwidget")
-        self.main_layout = QtWidgets.QHBoxLayout(self.centralwidget)
 
-        self.controlsWidget = QtWidgets.QWidget(self.centralwidget)
-        self.grid_layout = QtWidgets.QGridLayout(self.controlsWidget)
-        self.grid_layout.setContentsMargins(0, 0, 0, 0)
+        self.patternControls, self.patternTabLayout, self.figure, self.canvas = self.makeTab("Pattern")
+        self.cameraControls, self.cameraTabLayout, self.cam_figure, self.cam_canvas = self.makeTab("Camera && correction")
+        self.illumControls, self.illumTabLayout, _, _ = self.makeTab("Illumination", with_plot=False)
 
-        # The controls are in a scroll area, so they fit also on a small screen
-        self.controlsScroll = QtWidgets.QScrollArea(self.centralwidget)
-        self.controlsScroll.setWidget(self.controlsWidget)
-        self.controlsScroll.setWidgetResizable(True)
-        self.controlsScroll.setFrameShape(QFrame.NoFrame)
-        self.controlsScroll.setMinimumWidth(560)
-        self.controlsScroll.setMaximumWidth(580)
-        self.controlsScroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
-        self.main_layout.addWidget(self.controlsScroll)
+        # Widgets below are created with this parent and moved to their tab when added to its layout
+        self.controlsWidget = self.patternControls
 
 
 
@@ -257,7 +270,7 @@ class Ui_SLMcontroller(object):
         # Create the minimizer label (outside the frame)
         self.minimize_label = QtWidgets.QLabel(self.controlsWidget)
         self.minimize_label.setObjectName("minimize_label")
-        self.grid_layout.addWidget(self.minimize_label, 0, 0, 1, 5)
+        self.patternTabLayout.addWidget(self.minimize_label)
 
         # Create the frame for the minimizer
         self.minimizeFrame = QFrame(self.controlsWidget)
@@ -368,7 +381,7 @@ class Ui_SLMcontroller(object):
         self.progressBar.setTextVisible(True)
         self.minimizeLayout.addWidget(self.progressBar)
 
-        self.grid_layout.addWidget(self.minimizeFrame, 1, 0, 1, 5)
+        self.patternTabLayout.addWidget(self.minimizeFrame)
 
 
 
@@ -378,7 +391,7 @@ class Ui_SLMcontroller(object):
         # Create the file selection label (outside the frame)
         self.file_selection_label = QtWidgets.QLabel(self.controlsWidget)
         self.file_selection_label.setObjectName("file_selection_label")
-        self.grid_layout.addWidget(self.file_selection_label, 2, 0, 1, 5)
+        self.patternTabLayout.addWidget(self.file_selection_label)
 
         # Create the frame for the file selection section
         self.fileSelectionFrame = QFrame(self.controlsWidget)
@@ -408,16 +421,28 @@ class Ui_SLMcontroller(object):
         self.pushButton.clicked.connect(self.loadSelectedFile)
         self.fileSelectionLayout.addWidget(self.pushButton)
 
-        self.grid_layout.addWidget(self.fileSelectionFrame, 3, 0, 1, 5)
+        self.patternTabLayout.addWidget(self.fileSelectionFrame)
 
 
 
 
         ######################## LIVE CORRECTION ########################
 
+        self.controlsWidget = self.cameraControls
+
+        self.camera_label = self.sectionLabel("Polarization camera")
+        self.cameraTabLayout.addWidget(self.camera_label)
+        self.cameraFrame, self.cameraBoxLayout = self.sectionFrame()
+        self.cameraTabLayout.addWidget(self.cameraFrame)
+
+        self.registration_label = self.sectionLabel("Registration (where the SLM is on the camera)")
+        self.cameraTabLayout.addWidget(self.registration_label)
+        self.registrationFrame, self.registrationBoxLayout = self.sectionFrame()
+        self.cameraTabLayout.addWidget(self.registrationFrame)
+
         self.correction_label = QtWidgets.QLabel(self.controlsWidget)
         self.correction_label.setObjectName("correction_label")
-        self.grid_layout.addWidget(self.correction_label, 4, 0, 1, 5)
+        self.cameraTabLayout.addWidget(self.correction_label)
 
         self.correctionFrame = QFrame(self.controlsWidget)
         self.correctionFrame.setFrameShape(QFrame.StyledPanel)
@@ -446,8 +471,20 @@ class Ui_SLMcontroller(object):
         self.snapshot_button = QtWidgets.QPushButton("Snapshot", self.correctionFrame)
         self.snapshot_button.setToolTip("Take one camera image of what is on the SLM now and plot the polarization angle and intensity")
         self.snapshot_button.clicked.connect(self.takeSnapshot)
-        self.cameraLayout.addWidget(self.snapshot_button)
-        self.correctionLayout.addLayout(self.cameraLayout)
+        self.cameraBoxLayout.addLayout(self.cameraLayout)
+
+        # --- Live view row ---
+        self.liveLayout = QtWidgets.QHBoxLayout()
+        self.live_button = QtWidgets.QPushButton("Live view", self.correctionFrame)
+        self.live_button.setIcon(SLMcontroller.style().standardIcon(QStyle.SP_MediaPlay))
+        self.live_button.setToolTip("Continuously show the polarization angle (AoLP) the camera sees, next to the wanted pattern on the SLM "
+                                    "and their difference. Keeps running when you press Show in the Pattern tab.")
+        self.live_button.clicked.connect(self.toggleLive)
+        self.liveLayout.addWidget(self.live_button)
+        self.liveLayout.addWidget(self.snapshot_button)
+        self.live_status = QtWidgets.QLabel("", self.correctionFrame)
+        self.liveLayout.addWidget(self.live_status, stretch=1)
+        self.cameraBoxLayout.addLayout(self.liveLayout)
 
         # --- Registration row ---
         self.registrationLayout = QtWidgets.QHBoxLayout()
@@ -458,7 +495,7 @@ class Ui_SLMcontroller(object):
         self.registration_status = QtWidgets.QLabel(self.correctionFrame)
         self.registration_status.setWordWrap(True)
         self.registrationLayout.addWidget(self.registration_status, stretch=1)
-        self.correctionLayout.addLayout(self.registrationLayout)
+        self.registrationBoxLayout.addLayout(self.registrationLayout)
 
         # --- Loop settings ---
         self.corrSettingsLayout = QtWidgets.QGridLayout()
@@ -501,8 +538,10 @@ class Ui_SLMcontroller(object):
         self.corr_log.setStyleSheet("QPlainTextEdit { background-color: rgb(30, 30, 30); color: rgb(200, 200, 200); font-family: Consolas, monospace; font-size: 9pt; }")
         self.correctionLayout.addWidget(self.corr_log)
 
-        self.grid_layout.addWidget(self.correctionFrame, 5, 0, 1, 5)
+        self.cameraTabLayout.addWidget(self.correctionFrame)
         self.updateCorrectionControls()
+
+        self.controlsWidget = self.illumControls
 
 
 
@@ -512,7 +551,7 @@ class Ui_SLMcontroller(object):
         # Create the label for the diode frame (outside the frame)
         self.laser_label = QtWidgets.QLabel(self.controlsWidget)
         self.laser_label.setObjectName("laser_label")
-        self.grid_layout.addWidget(self.laser_label, 6, 0, 1, 5)
+        self.illumTabLayout.addWidget(self.laser_label)
 
         # Create a frame for laser control (spinbox, slider, buttons)
         self.laserControlFrame = QFrame(self.controlsWidget)
@@ -586,7 +625,7 @@ class Ui_SLMcontroller(object):
 
         self.laserControlLayout.addLayout(self.timed_illumination_layout)
 
-        self.grid_layout.addWidget(self.laserControlFrame, 7, 0, 1, 5)
+        self.illumTabLayout.addWidget(self.laserControlFrame)
 
 
 
@@ -596,7 +635,7 @@ class Ui_SLMcontroller(object):
         # Create the label for the Elliptec frame (outside the frame)
         self.elliptec_label = QtWidgets.QLabel(self.controlsWidget)
         self.elliptec_label.setObjectName("elliptec_label")
-        self.grid_layout.addWidget(self.elliptec_label, 8, 0, 1, 5)
+        self.illumTabLayout.addWidget(self.elliptec_label)
 
         # Create a frame for the Elliptec connection controls
         self.elliptecFrame = QFrame(self.controlsWidget)
@@ -663,21 +702,13 @@ class Ui_SLMcontroller(object):
         # Initialize as disconnected (also disables the position buttons)
         self.setElliptecStatus(connected=False)
 
-        self.grid_layout.addWidget(self.elliptecFrame, 9, 0, 1, 5)
+        self.illumTabLayout.addWidget(self.elliptecFrame)
 
         # Push all the sections to the top
-        self.grid_layout.setRowStretch(10, 1)
+        self.patternTabLayout.addStretch(1)
+        self.cameraTabLayout.addStretch(1)
+        self.illumTabLayout.addStretch(1)
 
-
-
-
-        ######################## PLOT ########################
-
-        # Matplotlib canvas on the right side
-        self.figure = Figure()
-        self.canvas = FigureCanvas(self.figure)
-        self.main_layout.addWidget(self.canvas, stretch=1)
-        self.canvas.mpl_connect("motion_notify_event", self.on_motion)
 
 
 
@@ -707,12 +738,49 @@ class Ui_SLMcontroller(object):
         self.timer.timeout.connect(self.updateCountdown)
 
 
+    def makeTab(self, title, with_plot=True):
+        """A tab with a scrollable column of controls on the left and (optionally) its own plot on the right."""
+        page = QtWidgets.QWidget()
+        hlayout = QtWidgets.QHBoxLayout(page)
+        controls = QtWidgets.QWidget()
+        vlayout = QtWidgets.QVBoxLayout(controls)
+        vlayout.setContentsMargins(0, 0, 0, 0)
+        scroll = QtWidgets.QScrollArea(page)
+        scroll.setWidget(controls)
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setMinimumWidth(560)
+        scroll.setMaximumWidth(600)
+        scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOff)
+        hlayout.addWidget(scroll)
+        figure = canvas = None
+        if with_plot:
+            figure = Figure()
+            canvas = FigureCanvas(figure)
+            canvas.mpl_connect("motion_notify_event", self.on_motion)
+            hlayout.addWidget(canvas, stretch=1)
+        else:
+            hlayout.addStretch(1)
+        self.tabs.addTab(page, title)
+        return controls, vlayout, figure, canvas
+
+    def sectionLabel(self, text):
+        label = QtWidgets.QLabel(f"<html><head/><body><p align=\"center\"><span style=\" font-weight:600;\">{text}</span></p></body></html>", self.controlsWidget)
+        return label
+
+    def sectionFrame(self):
+        frame = QFrame(self.controlsWidget)
+        frame.setFrameShape(QFrame.StyledPanel)
+        frame.setFrameShadow(QFrame.Sunken)
+        frame.setStyleSheet(FRAME_STYLE)
+        return frame, QtWidgets.QVBoxLayout(frame)
+
     def retranslateUi(self, SLMcontroller):
         _translate = QtCore.QCoreApplication.translate
         SLMcontroller.setWindowTitle(_translate("SLMcontroller", "SLM controller"))
         self.minimize_label.setText(_translate("SLMcontroller", "<html><head/><body><p align=\"center\"><span style=\" font-weight:600;\">Minimize pattern</span></p></body></html>"))
         self.file_selection_label.setText(_translate("SLMcontroller", "<html><head/><body><p align=\"center\"><span style=\" font-weight:600;\">SLM pattern file</span></p></body></html>"))
-        self.correction_label.setText(_translate("SLMcontroller", "<html><head/><body><p align=\"center\"><span style=\" font-weight:600;\">Live correction with the camera</span></p></body></html>"))
+        self.correction_label.setText(_translate("SLMcontroller", "<html><head/><body><p align=\"center\"><span style=\" font-weight:600;\">Live correction</span></p></body></html>"))
         self.laser_label.setText(_translate("SLMcontroller", "<html><head/><body><p align=\"center\"><span style=\" font-weight:600;\">LED diode controller</span></p></body></html>"))
         self.elliptec_label.setText(_translate("SLMcontroller", "<html><head/><body><p align=\"center\"><span style=\" font-weight:600;\">Thorlabs Elliptec (ELL6B) filter mount</span></p></body></html>"))
         self.OFF_button.setText(_translate("SLMcontroller", "OFF"))
@@ -736,23 +804,31 @@ class Ui_SLMcontroller(object):
 
     ######################## PLOTTING ########################
 
-    def plotImages(self, images):
-        """Plots a list of (data, title, label, vmin, vmax, cmap) next to each other on the canvas."""
-        self.figure.clear()
-        self.hover_images = {}
+    def clearFigure(self, figure):
+        """Clear one of the figures and forget its hover images."""
+        figure.clear()
+        self.hover_images = {ax: v for ax, v in self.hover_images.items() if ax.figure is not figure}
+        if figure is self.cam_figure:
+            self.live_plot = None   # the live view has to set up its axes again
+
+    def plotImages(self, images, figure=None, canvas=None):
+        """Plots a list of (data, title, label, vmin, vmax, cmap) next to each other (default: the Pattern tab)."""
+        figure = figure or self.figure
+        canvas = canvas or self.canvas
+        self.clearFigure(figure)
 
         for i, (data, title, label, vmin, vmax, cmap) in enumerate(images):
-            ax = self.figure.add_subplot(1, len(images), i + 1)
+            ax = figure.add_subplot(1, len(images), i + 1)
             im = ax.imshow(data, vmin=vmin, vmax=vmax, cmap=cmap)
-            cbar = self.figure.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            cbar = figure.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
             cbar.set_label(label, rotation=270, labelpad=15, fontsize=12)
             cbar.ax.tick_params(labelsize=12)
             ax.tick_params(axis='both', which='major', labelsize=12)
             ax.set_title(title, fontsize=16)
             self.hover_images[ax] = (data, label)
 
-        self.figure.tight_layout()
-        self.canvas.draw()  # Update the canvas
+        figure.tight_layout()
+        canvas.draw()  # Update the canvas
 
     def plotGraph(self):
         """Plots the wanted pattern (psi data)."""
@@ -804,6 +880,7 @@ class Ui_SLMcontroller(object):
             rgbimg = self.cal.convert_to_RGB(optbits).astype(dtype=np.int8)[: ,:, :]
             # Update the SLM screen
             self.cal.slm.updateArray(rgbimg)
+            self.shown_psi = self.psi_data   # the live view compares the camera with this
 
             # Update the plot
             self.plotGraph()
@@ -1012,10 +1089,13 @@ class Ui_SLMcontroller(object):
 
     def updateCorrectionControls(self):
         """Enable/disable the live correction buttons depending on the camera, registration and a running job."""
-        busy = self.cam_thread is not None
+        live = self.liveRunning()
+        busy = self.cam_thread is not None and not live   # snapshot / registration / correction running
         connected = self.cam_connected
         self.cam_connect_button.setText("Disconnect camera" if connected else "Connect camera")
         self.cam_connect_button.setEnabled(not busy)
+        self.live_button.setText("Stop live view" if live else "Live view")
+        self.live_button.setEnabled(connected and not busy)
         self.snapshot_button.setEnabled(connected and not busy)
         self.register_button.setEnabled(connected and not busy)
         self.correct_button.setEnabled(connected and not busy and self.registration is not None)
@@ -1029,6 +1109,7 @@ class Ui_SLMcontroller(object):
     def connectCamera(self):
         """Connect / disconnect the polarization camera."""
         if self.cam_connected:
+            self.stopLiveAndWait()
             self.cal.close_camera()
             self.cam_connected = False
             self.logCorrection("Camera disconnected.")
@@ -1047,7 +1128,10 @@ class Ui_SLMcontroller(object):
         self.updateCorrectionControls()
 
     def setCameraExposure(self):
-        if self.cam_connected and self.cam_thread is None:
+        if self.liveRunning():
+            self.cam_worker.pending_exposure = self.exposureSpin.value() * 1000.
+            self.logCorrection(f"Exposure will change to {self.exposureSpin.value():.2f} ms.")
+        elif self.cam_connected and self.cam_thread is None:
             us = max(self.exposureSpin.value() * 1000., 7.0)
             self.cal.cam.ExposureTime.SetValue(min(us, self.cal.cam.ExposureTime.GetMax()))
             self.logCorrection(f"Exposure set to {self.cal.exposure_time / 1000.:.2f} ms.")
@@ -1077,14 +1161,18 @@ class Ui_SLMcontroller(object):
         return job
 
     def takeSnapshot(self):
+        self.stopLiveAndWait()
         self.startCameraJob('snapshot')
 
     def startRegistration(self):
+        self.stopLiveAndWait()
+        self.shown_psi = None   # the SLM shows the test patterns now
         self.logCorrection("Registration: showing test patterns on the SLM...")
         self.statusbar.showMessage("Registering the SLM on the camera...")
         self.startCameraJob('register', out_folder=LIVE_CORRECTION_FOLDER)
 
     def startCorrection(self):
+        self.stopLiveAndWait()
         selected = self.comboBox.currentText()
         if not selected:
             self.show_error("No pattern", "Select the pattern to correct in the SLM pattern list.")
@@ -1117,22 +1205,134 @@ class Ui_SLMcontroller(object):
         self.logCorrection(f"Correcting {selected} (bits {bit_b[0]}-{bit_b[1]}, gain {self.gainSpin.value()}, "
                            f"max {self.iterSpin.value()} iterations). Images: {self.correction_run_dir}")
         self.statusbar.showMessage("Live correction running...")
+        self.shown_psi = psi_wanted
         self.startCameraJob('correct', corrector=self.corrector, iterations=self.iterSpin.value(),
                             run_dir=self.correction_run_dir, name=self.correction_name)
 
     def stopCorrection(self):
-        if self.cam_worker is not None:
+        if self.cam_worker is not None and self.cam_worker.job == 'correct':
             self.cam_worker.stop_requested = True
             self.logCorrection("Stopping after this iteration...")
+
+    def liveRunning(self):
+        return self.cam_thread is not None and self.cam_worker is not None and self.cam_worker.job == 'live'
+
+    def toggleLive(self):
+        if self.liveRunning():
+            self.cam_worker.stop_requested = True
+            self.live_button.setEnabled(False)
+            return
+        self.live_plot = None
+        self.logCorrection("Live view started.")
+        self.startCameraJob('live')
+
+    def stopLiveAndWait(self, timeout=30):
+        """Stop the live view (if running) and wait until the camera is free."""
+        if not self.liveRunning():
+            return
+        self.cam_worker.stop_requested = True
+        t0 = time.time()
+        while self.cam_thread is not None and time.time() - t0 < timeout:
+            QtWidgets.QApplication.processEvents()
+            time.sleep(0.02)
+
+    def liveTarget(self):
+        """(target angle on the camera, SLM area mask) for the pattern on the SLM, or None without a registration."""
+        if self.shown_psi is None or self.registration is None:
+            return None
+        key = (id(self.shown_psi), id(self.registration))
+        if key != self._live_target_key:
+            self._live_target = lc.target_on_camera(self.shown_psi, self.registration)
+            self._live_target_key = key
+        return self._live_target
+
+    def updateLive(self, d):
+        """Show one live frame: wanted pattern | measured AoLP | difference (updated in place, so it is fast)."""
+        psi = d['psi']
+        target = self.liveTarget()
+        if target is not None:
+            target_cam, inside = target
+            rows, cols = np.nonzero(inside)
+            crop = (slice(rows.min(), rows.max() + 1), slice(cols.min(), cols.max() + 1))
+            wanted = np.where(inside, target_cam, np.nan)[crop]
+            measured = np.where(inside, psi, np.nan)[crop]
+            diff = np.where(inside, lc.wrap180(psi - target_cam), np.nan)[crop]
+            core = ndimage.binary_erosion(inside, iterations=3)
+            rms = float(np.sqrt(np.nanmean(lc.wrap180(psi - target_cam)[core] ** 2)))
+            level = lc.camera_level(d['maxint'], inside)
+            layout = ('target', self._live_target_key)
+        elif self.shown_psi is not None:
+            # no registration: the wanted pattern in SLM pixels (camera convention) next to the full camera image
+            wanted = lc.target_camera_angle(self.shown_psi)
+            measured, diff, rms = psi, None, None
+            level = float(np.nanpercentile(d['maxint'], 99.9))
+            layout = ('slm', id(self.shown_psi))
+        else:
+            wanted, measured, diff, rms = None, psi, None, None
+            level = float(np.nanpercentile(d['maxint'], 99.9))
+            layout = ('camera', None)
+
+        if self.live_plot is None or self.live_plot['layout'] != layout:
+            # set up the axes once; the following frames only replace the data
+            self.clearFigure(self.cam_figure)
+            panels = []
+            if wanted is not None:
+                panels.append(('wanted', wanted, "Wanted (on the SLM now)" if diff is not None else "Wanted (SLM pixels, no registration)",
+                               "psi (deg)", -90, 90, 'twilight'))
+            panels.append(('measured', measured, "Live AoLP", "psi (deg)", -90, 90, 'twilight'))
+            if diff is not None:
+                panels.append(('diff', diff, "Live − wanted", "difference (deg)", -10, 10, 'RdBu_r'))
+            plot = {'layout': layout, 'ims': {}, 'axes': {}}
+            for i, (key, data, title, label, vmin, vmax, cmap) in enumerate(panels):
+                ax = self.cam_figure.add_subplot(1, len(panels), i + 1)
+                im = ax.imshow(data, vmin=vmin, vmax=vmax, cmap=cmap)
+                cbar = self.cam_figure.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+                cbar.set_label(label, rotation=270, labelpad=15)
+                ax.set_title(title)
+                self.hover_images[ax] = (data, label)
+                plot['ims'][key], plot['axes'][key] = im, ax
+            self.cam_figure.tight_layout()
+            self.live_plot = plot
+        else:
+            plot = self.live_plot
+            plot['ims']['measured'].set_data(measured)
+            self.hover_images[plot['axes']['measured']] = (measured, "psi (deg)")
+            if diff is not None:
+                plot['ims']['diff'].set_data(diff)
+                self.hover_images[plot['axes']['diff']] = (diff, "difference (deg)")
+
+        title = f"Live AoLP, frame {d['n']}"
+        plot['axes']['measured'].set_title(title)
+        if diff is not None:
+            plot['axes']['diff'].set_title(f"Live − wanted, rms {rms:.2f} deg")
+        self.cam_canvas.draw_idle()
+        warn = '  SATURATED - lower the exposure' if level > 0.95 else ('  very dark - LED on?' if level < 0.1 else '')
+        self.live_status.setText(f"frame {d['n']}, camera level {level:.2f}" + (f", rms {rms:.2f}°" if rms is not None else '') + warn)
+
+    def shutdown(self):
+        """Called when the app closes: stop the camera jobs and release the camera."""
+        if self.cam_worker is not None:
+            self.cam_worker.stop_requested = True
+        t0 = time.time()
+        while self.cam_thread is not None and time.time() - t0 < 30:
+            QtWidgets.QApplication.processEvents()
+            time.sleep(0.02)
+        if self.cam_connected:
+            self.cal.close_camera()
+            self.cam_connected = False
 
     def onCameraImage(self, d):
         kind = d['kind']
         if kind == 'snapshot':
             self.plotImages([(d['psi'], "Camera: polarization angle", "psi (deg)", -90, 90, 'twilight'),
-                             (d['maxint'], "Camera: max intensity", "intensity (1 = saturated)", 0, 1, 'inferno')])
+                             (d['maxint'], "Camera: max intensity", "intensity (1 = saturated)", 0, 1, 'inferno')],
+                            self.cam_figure, self.cam_canvas)
         elif kind == 'registration':
             self.plotImages([(d['mask'].astype(float), f"SLM: {d['name']}", "bit A / B", 0, 1, 'gray'),
-                             (d['psi'], "Camera: polarization angle", "psi (deg)", -90, 90, 'twilight')])
+                             (d['psi'], "Camera: polarization angle", "psi (deg)", -90, 90, 'twilight')],
+                            self.cam_figure, self.cam_canvas)
+        elif kind == 'live':
+            self.updateLive(d)
         elif kind == 'iteration':
             self.plotCorrection(d)
             self.statusbar.showMessage(f"Live correction: iteration {d['iteration']}, rms error {d['rms']:.2f} deg")
@@ -1142,27 +1342,26 @@ class Ui_SLMcontroller(object):
         cor = self.corrector
         rows, cols = np.nonzero(cor.inside)
         crop = (slice(rows.min(), rows.max() + 1), slice(cols.min(), cols.max() + 1))
-        self.figure.clear()
-        self.hover_images = {}
+        self.clearFigure(self.cam_figure)
         panels = [(np.where(cor.inside, cor.target_cam, np.nan)[crop], "Target (camera)", "psi (deg)", -90, 90, 'twilight'),
                   (np.where(cor.inside, res['psi'], np.nan)[crop], f"Measured, iteration {res['iteration']}", "psi (deg)", -90, 90, 'twilight'),
                   (res['err'][crop], f"Error, rms {res['rms']:.2f} deg", "error (deg)", -5, 5, 'RdBu_r')]
         for i, (data, title, label, vmin, vmax, cmap) in enumerate(panels):
-            ax = self.figure.add_subplot(2, 2, i + 1)
+            ax = self.cam_figure.add_subplot(2, 2, i + 1)
             im = ax.imshow(data, vmin=vmin, vmax=vmax, cmap=cmap)
-            cbar = self.figure.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
+            cbar = self.cam_figure.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
             cbar.set_label(label, rotation=270, labelpad=15)
             ax.set_title(title)
             self.hover_images[ax] = (data, label)
-        ax = self.figure.add_subplot(2, 2, 4)
+        ax = self.cam_figure.add_subplot(2, 2, 4)
         h = cor.history
         ax.plot([x['iteration'] for x in h], [x['rms'] for x in h], 'o-', label='rms')
         ax.plot([x['iteration'] for x in h], [x['p95'] for x in h], 's--', label='95% of |error| below')
         ax.set_xlabel('iteration'); ax.set_ylabel('error (deg)'); ax.set_ylim(bottom=0)
         ax.grid(alpha=0.3); ax.legend()
         ax.set_title(f"camera level {res.get('level', np.nan):.2f}")
-        self.figure.tight_layout()
-        self.canvas.draw()
+        self.cam_figure.tight_layout()
+        self.cam_canvas.draw()
 
     def onCameraError(self, message):
         job = self.stopCameraThread()
@@ -1172,7 +1371,10 @@ class Ui_SLMcontroller(object):
 
     def onCameraFinished(self, result):
         job = self.stopCameraThread()
-        if job == 'register':
+        if job == 'live':
+            self.logCorrection("Live view stopped.")
+            self.live_status.setText("")
+        elif job == 'register':
             self.registration = result
             self.updateCorrectionControls()
             self.statusbar.showMessage("Registration done.")
@@ -1203,6 +1405,7 @@ class Ui_SLMcontroller(object):
         self.loadFilesToComboBox()
         self.comboBox.setCurrentText(save_path.name)
         self.psi_data = cor.psi_wanted
+        self.shown_psi = cor.psi_wanted
         start, best = cor.history[0]['rms'], cor.best_rms
         self.statusbar.showMessage(f"Correction done: rms {start:.2f} -> {best:.2f} deg. Saved {save_path.name}")
         QMessageBox.information(None, "Live correction finished",
@@ -1448,7 +1651,7 @@ if __name__ == "__main__":
     ui.setupUi(SLMcontroller)
 
     # Ensure the program exits when the main window is closed
-    app.aboutToQuit.connect(app.quit)
+    app.aboutToQuit.connect(ui.shutdown)
 
     SLMcontroller.show()
     sys.exit(app.exec_())

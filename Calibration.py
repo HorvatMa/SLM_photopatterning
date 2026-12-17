@@ -208,7 +208,16 @@ class SLMcalibration:
 
         return self.fig, self.axs
          
-    def get_region(self, which = 'polarization'):
+    @staticmethod
+    def region_image(mono_img, which='polarization'):
+        '''uint8 image (superpixels) of the polarization angle or of the max intensity, for the ROI selection.'''
+        if which == 'intensity':
+            max_values = (polar_image(mono_img)/SLMcalibration.NORM).max(axis=-1)
+            return (255*np.clip(max_values, 0, 1)).astype(np.uint8)
+        pol = stks.psi(stks.stokes(mono_img))   #Angle of polarization
+        return ((pol - (-90)) * (255 - 0) / (90 - (-90))).astype(np.uint8)
+
+    def get_region(self, which = 'polarization', live = True):
         
         '''
         Get your region of interest and write the indices of your ROI (imin, imax, jmin, jmax) in an instance variable.
@@ -216,6 +225,8 @@ class SLMcalibration:
         
         which: string that tells whether you are looking at intensity or polarization values of the senzor. Default is
         'polarization', because you can more accurately determine the location of SLM activate area.
+        live: if True (default), the camera image in the selection window is updated continuously (press
+        "Freeze" to stop it). The rectangles you draw stay in place from frame to frame.
        
         '''
         
@@ -245,10 +256,9 @@ class SLMcalibration:
         root = tk.Tk()
         
         #If you are looking at intensity or polarization values.
-        if which == 'intensity':
-            app = ImageSelectorApp(root, intensity_bit)
-        else: 
-            app = ImageSelectorApp(root, polarization_bit)
+        first = intensity_bit if which == 'intensity' else polarization_bit
+        frame_source = (lambda: SLMcalibration.region_image(self.get_image(), which)) if live else None
+        app = ImageSelectorApp(root, first, frame_source=frame_source)
             
             
         root.mainloop()

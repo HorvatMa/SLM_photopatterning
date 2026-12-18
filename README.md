@@ -106,6 +106,7 @@ The three sub-folders are created automatically the first time the program runs.
 ```bat
 python GUI_SLM_v2.py           :: main GUI
 python calibration_run.py      :: calibration scan (interactive, in a terminal)
+python calibration_run_legacy.py :: the same scan with the old single-snapshot ROI picker (before 17.12.2026)
 python create_vzorec_360.py    :: generate a wanted pattern (edit the bottom of the file first)
 python see_scan_file.py        :: inspect a calibration scan (set the file name at the top)
 python test_slm_display.py     :: check that the SLM image is displayed right (new PC)
@@ -153,9 +154,13 @@ The SLM works with any graphics card (Intel/AMD/NVIDIA); NVIDIA is only needed f
    - the program sets every bit (default `0..1022` in steps of 2) on the whole SLM, waits 1.1 s for the SLM to respond,
      averages `n_average` frames, optionally Gaussian-smooths them, and stores the normalized Stokes parameters for every ROI pixel
    - output: `<name>.dat` (big array) + `<name>_info.npz` (metadata) in `SLM_scan_files/`
+   - `calibration_run_legacy.py` runs the same scan with the ROI picker as it was before 17.12.2026 (one snapshot, no live
+     image; `RectangleFinder_legacy.py`). Use it if the live ROI picker causes problems; the output files are the same.
 3. **Minimize** (GUI, *Minimize pattern* section): choose the wanted pattern, the calibration `_info.npz`, bit
-   bounds, angle bounds and λ (the smoothness weight), then press **Minimize**. For every pixel the minimizer finds the bit whose
-   measured (S1, S2) is closest to the wanted `(cos 2ψ, sin 2ψ)`, with a smoothness term weighted by λ.
+   bounds, angle bounds and λ, then press **Minimize**. For every camera pixel of the calibration ROI, independently, the minimizer
+   tries every scanned bit in the bit window and keeps the one whose measured (S1, S2) direction is closest to the wanted
+   `(cos 2ψ, sin 2ψ)`, plus a λ-weighted term that picks the period of the SLM's ψ(bit) curve from the 0–360° pattern angle.
+   Full description, parameter choice and known issues: **[docs/MINIMIZATION.md](docs/MINIMIZATION.md)**.
    The result is saved as `<name>.npz` in `SLM_optimized_structures/` and plotted.
 4. **Show** (GUI, *SLM pattern file* section): the new file is already selected in the list; **Show** sends it to the SLM.
 5. **Live correction** (GUI, *Camera & correction* tab, optional but recommended; the tab also has a **Live view** of the
@@ -216,15 +221,17 @@ Data files are **not** in the repo (`.gitignore`).
 GUI_SLM_v2.py         main PyQt5 GUI: minimizer + SLM pattern display + LED diode + Elliptec
 Calibration.py        SLMcalibration: SLM (slmpy) and camera (PySpin) wrapper + calibration scan (SLM_scan)
 calibration_run.py    script that runs a calibration scan
+calibration_run_legacy.py  the same scan with the pre-17.12.2026 single-snapshot ROI picker (RectangleFinder_legacy.py)
 live_correction.py    SLM -> camera registration + closed-loop correction of the SLM bits with the camera
 fringing_test.py      DoLP loss at large bit jumps between neighbouring SLM pixels (docs/LIVE_CORRECTION.md, section 5)
 polarimetry.py        polarization camera image -> 4 channels (polar_image) -> Stokes (stokes, psi, chi)
 minimize_cuda.py      get_best_psi on the GPU (cupy)
-minimize_pattern.py   get_best_psi on the CPU (numba), same interface without cuda_on
+minimize_pattern.py   get_best_psi on the CPU (numpy), same interface without cuda_on (docs/MINIMIZATION.md)
 VISA_connection.py    LaserController: Thorlabs ITC4020 over VISA (SCPI commands)
 filtermount.py        ELL6Bmanager: Thorlabs ELL6B 2-position mount (positions 1/2 <-> raw 0/31)
 paths.py              data folder locations + find_calibration_dat
-RectangleFinder_v2.py Tk tool to draw the ROI rectangle on a camera image
+RectangleFinder_v2.py Tk tool to draw the ROI rectangle on a camera image (live)
+RectangleFinder_legacy.py  unchanged copy of RectangleFinder_v2.py from before 17.12.2026 (for calibration_run_legacy.py)
 create_vzorec_360.py  pattern generator (script)
 see_scan_file.py      calibration scan viewer / analysis (script)
 test_slm_display.py   checks that the SLM image arrives unchanged on this PC (run on every new PC)

@@ -182,6 +182,7 @@ The SLM works with any graphics card (Intel/AMD/NVIDIA); NVIDIA is only needed f
    - Without the GUI: `python live_correction.py register`, `python live_correction.py correct uniform_90.npz`
      (`--simulate` runs it on a simulated camera).
    - Full description, results and the fringing (elliptical polarization) investigation: **[docs/LIVE_CORRECTION.md](docs/LIVE_CORRECTION.md)**.
+   - How the correction loop works in depth (iteration, convergence, noise floor, stopping): **[docs/LIVE_CORRECTION_ALGORITHM.md](docs/LIVE_CORRECTION_ALGORITHM.md)**.
 6. **Expose** (GUI): set the LED current and turn the diode **ON**, connect the Elliptec, then **SET TIMED** moves the filter mount to
    position 2 for the set time and back to position 1 afterwards. **Abort** returns it at once.
 

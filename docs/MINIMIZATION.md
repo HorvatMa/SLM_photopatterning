@@ -5,6 +5,9 @@ mathematics; the GUI (`GUI_SLM_v2.py`, *Pattern* tab → *Minimize pattern* → 
 This document describes what the code actually does, line by line where it matters, including its quirks. It was written
 from the code as of 18.12.2026 (commit `1e40f44`); nothing in the minimizer was changed for it.
 
+This is the **open-loop** minimizer (calibration only). The closed-loop correction against the camera is described in
+**[LIVE_CORRECTION_ALGORITHM.md](LIVE_CORRECTION_ALGORITHM.md)**.
+
 **In one sentence:** for every camera pixel of the calibration ROI, independently, the minimizer tries **every scanned
 bit** inside the bit window and keeps the one with the smallest cost, where the cost is the distance between the measured
 and the wanted polarization direction plus a λ-weighted term that says *which period of the SLM's ψ(bit) curve* to use.

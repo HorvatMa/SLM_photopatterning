@@ -95,6 +95,9 @@ The command line versions save an image of every iteration and `<name>_corrected
 
 ## 3. How it works
 
+This section is the overview. The full derivation (registration fit, smoothing, convergence and stability, the noise floor of the
+reported RMS, the stopping rule) is in **[LIVE_CORRECTION_ALGORITHM.md](LIVE_CORRECTION_ALGORITHM.md)**.
+
 ### 3.1 Conventions
 
 These are the same as in the rest of the program, so a pattern means the same with or without correction:
@@ -330,6 +333,7 @@ DoLP.*
 | `GUI_SLM_v2.py` | *Camera & correction* tab; the camera jobs (live view, snapshot, registration, correction) run in a `CameraWorker` in a `QThread` (like the minimizer's `Worker`), one at a time |
 | `fringing_test.py` | the fringing test of section 5 |
 | `docs/LIVE_CORRECTION.md` | this document |
+| `docs/LIVE_CORRECTION_ALGORITHM.md` | the algorithm in depth |
 
 The loop only talks to the hardware through two functions, `show(bits)` and `measure() → (stokes (H, W, 2), max intensity)`,
 so the same code runs on the real setup and on the simulation.
